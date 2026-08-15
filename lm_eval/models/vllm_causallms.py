@@ -82,10 +82,18 @@ def _vllm_mp_worker(
         result_queue.put((local_dp_rank, []))
         return None
 
-    os.environ["VLLM_DP_RANK"] = os.environ["VLLM_DP_RANK_LOCAL"] = str(local_dp_rank)
-    os.environ["VLLM_DP_SIZE"] = str(dp_size)
-    os.environ["VLLM_DP_MASTER_IP"] = str(dp_master_ip)
-    os.environ["VLLM_DP_MASTER_PORT"] = str(dp_master_port)
+    # vLLM 0.18+ rejects offline DP for dense models via VLLM_DP_* env vars.
+    # Instead, pin each worker to its own GPU(s) via CUDA_VISIBLE_DEVICES,
+    # making each worker a fully independent single-GPU vLLM instance.
+    tp_size = model_args.get("tensor_parallel_size", 1)
+    parent_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if parent_cuda_visible:
+        all_gpus = parent_cuda_visible.split(",")
+    else:
+        all_gpus = [str(i) for i in range(dp_size * tp_size)]
+    start = local_dp_rank * tp_size
+    worker_gpus = all_gpus[start:start + tp_size]
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(worker_gpus)
 
     llm = None
     try:
@@ -186,7 +194,6 @@ class VLLM(TemplateLM):
             "tensor_parallel_size": int(tensor_parallel_size),
             "max_model_len": int(self._max_length) if self._max_length else None,
             "max_num_seqs": kwargs.get("max_num_seqs", max_batch_size),
-            "swap_space": int(swap_space),
             "quantization": quantization,
             "seed": int(seed),
             "enable_lora": bool(lora_local_path),
